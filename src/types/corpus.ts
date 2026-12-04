@@ -1,5 +1,7 @@
 export type StepId = 'upload' | 'align' | 'proofread' | 'export';
 
+export type AlignmentProvider = 'gemini' | 'ollama-llm' | 'ollama-embed';
+
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
 
 export type ThinkingLevelOption = 'LOW' | 'MEDIUM';
@@ -7,10 +9,19 @@ export type ThinkingLevelOption = 'LOW' | 'MEDIUM';
 export type ModelPreset = 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen' | 'custom';
 
 export interface AppSettings {
+  provider: AlignmentProvider;
   apiKey: string;
   modelPreset: ModelPreset;
   customModelId: string;
   thinkingLevel: ThinkingLevelOption;
+  ollamaBaseUrl: string;
+  ollamaLlmModel: string;
+  ollamaEmbedModel: string;
+  geminiRateLimitPacingEnabled: boolean;
+  geminiMaxRequestsPerMinute: number;
+  geminiMaxTokensPerMinute: number;
+  geminiMinDelaySeconds: number;
+  geminiAutoCalculateDelay: boolean;
   concurrency: number; // 1-3
   domain: string;
   sourceTitle: string;
@@ -79,6 +90,18 @@ export interface ChunkPair {
   segments?: AlignedSegmentDraft[];
   actualInputTokens?: number;
   actualOutputTokens?: number;
+}
+
+export interface EmbeddingBatchJob {
+  index: number;
+  side: 'en' | 'fa';
+  sideBatchIndex: number;
+  sentenceStart: number;
+  sentenceEnd: number;
+  sentenceCount: number;
+  status: ChunkStatus;
+  error?: string;
+  attempts: number;
 }
 
 export interface CostEstimate {

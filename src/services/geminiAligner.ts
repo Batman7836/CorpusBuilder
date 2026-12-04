@@ -7,6 +7,11 @@ import type {
   ThinkingLevelOption,
 } from '../types/corpus';
 import { createSegmentId } from '../utils/proofreadOps';
+import {
+  estimateGeminiInputTokens,
+  type GeminiRateLimiter,
+  type RateLimitSnapshot,
+} from '../utils/rateLimiter';
 
 export const ALIGNMENT_RESPONSE_SCHEMA: Schema = {
   type: Type.ARRAY,
@@ -46,6 +51,9 @@ export interface AlignChunkOptions {
   totalChunks: number;
   signal?: AbortSignal;
   onRetry?: (attempt: number, delayMs: number, reason: string) => void;
+  rateLimiter?: GeminiRateLimiter;
+  onPacing?: (snapshot: RateLimitSnapshot | null) => void;
+  onCooldown?: (remainingMs: number | null) => void;
 }
 
 export interface AlignChunkResult {
@@ -78,6 +86,68 @@ function isRetryableError(err: unknown): boolean {
   return /429|500|502|503|504|rate.?limit|quota|resource.?exhausted|overloaded|timeout|network|fetch/i.test(
     msg
   );
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const status = record?.status ?? record?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  return status === 429 || status === '429' || /429|resource[_\s.-]*exhausted/i.test(msg);
+}
+
+function getRetryAfterMs(err: unknown): number | undefined {
+  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const response =
+    record?.response && typeof record.response === 'object'
+      ? (record.response as Record<string, unknown>)
+      : undefined;
+  const headers = record?.headers ?? response?.headers;
+  let retryAfter: string | null | undefined;
+
+  if (headers && typeof headers === 'object') {
+    const headerRecord = headers as Record<string, unknown> & {
+      get?: (name: string) => string | null;
+    };
+    const headerValue =
+      typeof headerRecord.get === 'function'
+        ? headerRecord.get('retry-after')
+        : headerRecord['retry-after'] ?? headerRecord['Retry-After'];
+    if (typeof headerValue === 'string') retryAfter = headerValue;
+  }
+
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const dateMs = Date.parse(retryAfter);
+    if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  }
+
+  const msg = err instanceof Error ? err.message : String(err);
+  const durationMatch = msg.match(/(?:retry(?:\s+in)?|retryDelay["'\s:=]+)[^\d]*(\d+(?:\.\d+)?)\s*(ms|s|sec(?:onds?)?|m|min(?:utes?)?)/i);
+  if (durationMatch) {
+    const value = Number(durationMatch[1]);
+    const unit = durationMatch[2].toLowerCase();
+    if (unit === 'ms') return value;
+    if (unit.startsWith('m')) return value * 60_000;
+    return value * 1000;
+  }
+
+  const details = record?.details ?? response?.details;
+  if (Array.isArray(details)) {
+    for (const detail of details) {
+      if (!detail || typeof detail !== 'object') continue;
+      const retryDelay = (detail as Record<string, unknown>).retryDelay;
+      if (typeof retryDelay === 'string') {
+        const detailMatch = retryDelay.match(/^(\d+(?:\.\d+)?)(ms|s|m)$/i);
+        if (detailMatch) {
+          const value = Number(detailMatch[1]);
+          const unit = detailMatch[2].toLowerCase();
+          return unit === 'ms' ? value : unit === 'm' ? value * 60_000 : value * 1000;
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 export function parseAlignmentJsonResponse(rawText: string): AlignedSegmentDraft[] {
@@ -123,7 +193,18 @@ export function parseAlignmentJsonResponse(rawText: string): AlignedSegmentDraft
 }
 
 export async function alignChunkWithGemini(options: AlignChunkOptions): Promise<AlignChunkResult> {
-  const { apiKey, modelId, thinkingLevel, chunk, totalChunks, signal, onRetry } = options;
+  const {
+    apiKey,
+    modelId,
+    thinkingLevel,
+    chunk,
+    totalChunks,
+    signal,
+    onRetry,
+    rateLimiter,
+    onPacing,
+    onCooldown,
+  } = options;
 
   if (!apiKey.trim()) {
     throw new Error('Gemini API key is required. Please configure it in Settings.');
@@ -139,7 +220,9 @@ ${chunk.enText}
 === PERSIAN TRANSLATION WINDOW (includes ~15% boundary overlap) ===
 ${chunk.faText}`;
 
-  const maxAttempts = 5;
+  const maxAttempts = 8;
+  let rateLimitRetries = 0;
+  let transientRetries = 0;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -148,6 +231,17 @@ ${chunk.faText}`;
     }
 
     try {
+      let reservationId: number | undefined;
+      if (rateLimiter) {
+        const promptTokens = estimateGeminiInputTokens(
+          `${ALIGNMENT_SYSTEM_INSTRUCTION}\n${userPrompt}`
+        );
+        reservationId = await rateLimiter.acquire(promptTokens, signal, (snapshot) => {
+          onPacing?.(snapshot);
+        });
+        onPacing?.(null);
+      }
+
       const sdkThinkingLevel =
         thinkingLevel === 'MEDIUM' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
 
@@ -169,6 +263,12 @@ ${chunk.faText}`;
 
       const text = response.text ?? '';
       const segments = parseAlignmentJsonResponse(text);
+      const actualTokens =
+        response.usageMetadata?.totalTokenCount ??
+        response.usageMetadata?.promptTokenCount;
+      if (reservationId !== undefined) {
+        rateLimiter?.recordActualTokens(reservationId, actualTokens);
+      }
 
       return {
         segments,
@@ -180,12 +280,34 @@ ${chunk.faText}`;
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
-      if (attempt < maxAttempts && isRetryableError(err)) {
-        const baseDelay = 1500 * Math.pow(2, attempt - 1);
+      if (isRateLimitError(err)) {
+        if (rateLimitRetries >= 3) {
+          throw err;
+        }
+        rateLimitRetries += 1;
+        const fallbackDelays = [15_000, 30_000, 60_000];
+        const retryAfterMs = getRetryAfterMs(err);
+        const delayMs =
+          retryAfterMs ?? fallbackDelays[rateLimitRetries - 1] + 1000 + Math.floor(Math.random() * 2001);
+        const reason = err instanceof Error ? err.message : String(err);
+        onRetry?.(rateLimitRetries, delayMs, reason);
+        let remainingMs = delayMs;
+        onCooldown?.(remainingMs);
+        while (remainingMs > 0) {
+          const interval = Math.min(1000, remainingMs);
+          await sleep(interval, signal);
+          remainingMs -= interval;
+          onCooldown?.(remainingMs > 0 ? remainingMs : null);
+        }
+        continue;
+      }
+      if (transientRetries < 4 && isRetryableError(err)) {
+        transientRetries += 1;
+        const baseDelay = 1500 * Math.pow(2, transientRetries - 1);
         const jitter = Math.floor(Math.random() * 600);
         const delayMs = Math.min(30000, baseDelay + jitter);
         const reason = err instanceof Error ? err.message : String(err);
-        onRetry?.(attempt, delayMs, reason);
+        onRetry?.(transientRetries, delayMs, reason);
         await sleep(delayMs, signal);
         continue;
       }

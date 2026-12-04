@@ -30,11 +30,23 @@ function getDb(): Promise<IDBPDatabase<CorpusDBSchema>> {
   return dbPromise;
 }
 
+export const DEFAULT_OLLAMA_BASE_URL = '/ollama-api';
+export const DEFAULT_OLLAMA_EMBED_MODEL = 'aligh4699/heydariAI-persian-embeddings';
+
 export const DEFAULT_SETTINGS: AppSettings = {
+  provider: 'gemini',
   apiKey: '',
   modelPreset: 'gemini-3.5-flash-lite',
   customModelId: '',
   thinkingLevel: 'LOW',
+  ollamaBaseUrl: DEFAULT_OLLAMA_BASE_URL,
+  ollamaLlmModel: '',
+  ollamaEmbedModel: DEFAULT_OLLAMA_EMBED_MODEL,
+  geminiRateLimitPacingEnabled: true,
+  geminiMaxRequestsPerMinute: 12,
+  geminiMaxTokensPerMinute: 200_000,
+  geminiMinDelaySeconds: 4.5,
+  geminiAutoCalculateDelay: false,
   concurrency: 2,
   domain: 'Literature',
   sourceTitle: 'Untitled Book',
@@ -46,9 +58,31 @@ export function loadSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const provider =
+      parsed.provider === 'ollama-llm' || parsed.provider === 'ollama-embed'
+        ? parsed.provider
+        : 'gemini';
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      provider,
+      ollamaBaseUrl: parsed.ollamaBaseUrl?.trim() || DEFAULT_OLLAMA_BASE_URL,
+      ollamaEmbedModel: parsed.ollamaEmbedModel ?? DEFAULT_OLLAMA_EMBED_MODEL,
+      ollamaLlmModel: parsed.ollamaLlmModel ?? '',
+      geminiRateLimitPacingEnabled: parsed.geminiRateLimitPacingEnabled ?? true,
+      geminiMaxRequestsPerMinute: Math.max(
+        1,
+        Math.floor(Number(parsed.geminiMaxRequestsPerMinute) || 12)
+      ),
+      geminiMaxTokensPerMinute: Math.max(
+        1,
+        Math.floor(Number(parsed.geminiMaxTokensPerMinute) || 200_000)
+      ),
+      geminiMinDelaySeconds: Math.max(
+        0,
+        Number(parsed.geminiMinDelaySeconds ?? 4.5)
+      ),
+      geminiAutoCalculateDelay: parsed.geminiAutoCalculateDelay ?? false,
       concurrency: Math.max(1, Math.min(3, Number(parsed.concurrency) || 2)),
     };
   } catch {
@@ -65,10 +99,26 @@ export function saveSettings(settings: AppSettings): void {
 }
 
 export function getResolvedModelId(settings: AppSettings): string {
+  if (settings.provider === 'ollama-llm') {
+    return settings.ollamaLlmModel.trim();
+  }
+  if (settings.provider === 'ollama-embed') {
+    return settings.ollamaEmbedModel.trim() || DEFAULT_OLLAMA_EMBED_MODEL;
+  }
   if (settings.modelPreset === 'custom') {
     return settings.customModelId.trim() || 'gemini-3.5-flash-lite';
   }
   return settings.modelPreset;
+}
+
+export function isProviderConfigured(settings: AppSettings): boolean {
+  if (settings.provider === 'ollama-llm') {
+    return Boolean(settings.ollamaBaseUrl.trim() && settings.ollamaLlmModel.trim());
+  }
+  if (settings.provider === 'ollama-embed') {
+    return Boolean(settings.ollamaBaseUrl.trim() && settings.ollamaEmbedModel.trim());
+  }
+  return Boolean(settings.apiKey.trim());
 }
 
 export function getActiveProjectId(): string | null {

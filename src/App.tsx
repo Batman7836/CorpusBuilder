@@ -11,6 +11,7 @@ import {
   deleteProject as deleteProjectFromDb,
   getActiveProjectId,
   getResolvedModelId,
+  isProviderConfigured,
   listProjects,
   loadSettings,
   saveProject as saveProjectToDb,
@@ -18,15 +19,24 @@ import {
   setActiveProjectId as setActiveProjectIdInStorage,
 } from './services/db';
 import { alignChunkWithGemini, stitchAlignedChunks } from './services/geminiAligner';
+import {
+  alignChunkWithOllama,
+  alignSentencesWithDP,
+  embedSentencesBatch,
+  OLLAMA_CONNECTION_ERROR,
+  prepareEmbeddingAlignment,
+} from './services/ollamaAligner';
 import type {
   AlignedSegment,
   AppSettings,
   ChunkPair,
   CorpusProject,
+  EmbeddingBatchJob,
   SourceDocument,
 } from './types/corpus';
 import { buildProportionalChunks, calculateCostEstimate } from './utils/chunker';
 import { normalizeEnglishText, normalizePersianText } from './utils/persian';
+import { GeminiRateLimiter } from './utils/rateLimiter';
 import { SAMPLE_EN_TEXT, SAMPLE_FA_TEXT } from './utils/sampleCorpus';
 
 export const App: React.FC = () => {
@@ -42,8 +52,21 @@ export const App: React.FC = () => {
   const [isRunningAlignment, setIsRunningAlignment] = useState(false);
   const [isPausedAlignment, setIsPausedAlignment] = useState(false);
   const [alignmentStatusNote, setAlignmentStatusNote] = useState<string | null>(null);
+  const [embeddingBatches, setEmbeddingBatches] = useState<EmbeddingBatchJob[]>([]);
+  const [embeddingSentences, setEmbeddingSentences] = useState<{
+    enSentences: string[];
+    faSentences: string[];
+  }>({ enSentences: [], faSentences: [] });
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const embeddingVectorsRef = useRef<{ en: number[][]; fa: number[][] }>({
+    en: [],
+    fa: [],
+  });
+  const geminiRateLimiterRef = useRef<{
+    key: string;
+    limiter: GeminiRateLimiter;
+  } | null>(null);
 
   // Synchronize dark/light theme class on document element
   useEffect(() => {
@@ -53,6 +76,34 @@ export const App: React.FC = () => {
       document.documentElement.classList.remove('dark');
     }
   }, [settings.theme]);
+
+  useEffect(() => {
+    if (
+      settings.provider !== 'ollama-embed' ||
+      !currentProject?.enDoc ||
+      !currentProject.faDoc
+    ) {
+      return;
+    }
+    const prepared = prepareEmbeddingAlignment(
+      currentProject.enDoc.normalizedText,
+      currentProject.faDoc.normalizedText
+    );
+    setEmbeddingSentences({
+      enSentences: prepared.enSentences,
+      faSentences: prepared.faSentences,
+    });
+    setEmbeddingBatches(prepared.batches);
+    embeddingVectorsRef.current = {
+      en: new Array(prepared.enSentences.length),
+      fa: new Array(prepared.faSentences.length),
+    };
+  }, [
+    settings.provider,
+    currentProject?.id,
+    currentProject?.enDoc?.normalizedText,
+    currentProject?.faDoc?.normalizedText,
+  ]);
 
   // Load projects from IndexedDB on startup
   useEffect(() => {
@@ -197,10 +248,10 @@ export const App: React.FC = () => {
     return calculateCostEstimate(currentProject.chunks, getResolvedModelId(settings));
   }, [currentProject, settings]);
 
-  // Alignment Queue Loop
+  // Alignment Queue Loop (Gemini API + Ollama Local LLM)
   const runAlignmentQueue = useCallback(
     async (chunksToProcessIndices: number[]) => {
-      if (!currentProject || !settings.apiKey.trim()) {
+      if (!currentProject || !isProviderConfigured(settings)) {
         setIsSettingsOpen(true);
         return;
       }
@@ -214,7 +265,32 @@ export const App: React.FC = () => {
 
       const indicesQueue = [...chunksToProcessIndices];
       const modelId = getResolvedModelId(settings);
-      const concurrency = settings.concurrency;
+      const pacingEnabled =
+        settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled;
+      const concurrency = pacingEnabled ? 1 : settings.concurrency;
+      const minDelayMs =
+        (settings.geminiAutoCalculateDelay
+          ? 60 / Math.max(1, settings.geminiMaxRequestsPerMinute)
+          : settings.geminiMinDelaySeconds) * 1000;
+      const rateLimitKey = [
+        settings.geminiMaxRequestsPerMinute,
+        settings.geminiMaxTokensPerMinute,
+        minDelayMs,
+      ].join(':');
+      if (
+        pacingEnabled &&
+        (!geminiRateLimiterRef.current || geminiRateLimiterRef.current.key !== rateLimitKey)
+      ) {
+        geminiRateLimiterRef.current = {
+          key: rateLimitKey,
+          limiter: new GeminiRateLimiter({
+            maxRequestsPerMinute: settings.geminiMaxRequestsPerMinute,
+            maxTokensPerMinute: settings.geminiMaxTokensPerMinute,
+            minDelayMs,
+          }),
+        };
+      }
+      const rateLimiter = pacingEnabled ? geminiRateLimiterRef.current?.limiter : undefined;
 
       const processSingleChunk = async (chunkIdx: number) => {
         // Mark chunk processing
@@ -229,21 +305,53 @@ export const App: React.FC = () => {
         if (!chunkToAlign) return;
 
         try {
-          const res = await alignChunkWithGemini({
-            apiKey: settings.apiKey,
-            modelId,
-            thinkingLevel: settings.thinkingLevel,
-            chunk: chunkToAlign,
-            totalChunks: currentProject.chunks.length,
-            signal: controller.signal,
-            onRetry: (attempt, delayMs, reason) => {
-              setAlignmentStatusNote(
-                `Chunk #${chunkIdx + 1}: Rate limited/temporary error. Retrying attempt ${attempt} in ${(
-                  delayMs / 1000
-                ).toFixed(1)}s (${reason})`
-              );
-            },
-          });
+          const res =
+            settings.provider === 'ollama-llm'
+              ? await alignChunkWithOllama({
+                  baseUrl: settings.ollamaBaseUrl,
+                  modelId,
+                  chunk: chunkToAlign,
+                  totalChunks: currentProject.chunks.length,
+                  signal: controller.signal,
+                })
+              : await alignChunkWithGemini({
+                  apiKey: settings.apiKey,
+                  modelId,
+                  thinkingLevel: settings.thinkingLevel,
+                  chunk: chunkToAlign,
+                  totalChunks: currentProject.chunks.length,
+                  signal: controller.signal,
+                  onRetry: (attempt, delayMs, reason) => {
+                    if (!/429|resource[_\s.-]*exhausted/i.test(reason)) {
+                      setAlignmentStatusNote(
+                        `Chunk #${chunkIdx + 1}: Temporary error. Retrying attempt ${attempt} in ${(
+                          delayMs / 1000
+                        ).toFixed(1)}s (${reason})`
+                      );
+                    }
+                  },
+                  onCooldown: (remainingMs) => {
+                    setAlignmentStatusNote(
+                      remainingMs === null
+                        ? null
+                        : `429 Cooldown: retrying chunk ${chunkIdx + 1} in ${Math.ceil(
+                            remainingMs / 1000
+                          )}s...`
+                    );
+                  },
+                  rateLimiter,
+                  onPacing: (snapshot) => {
+                    if (!snapshot) {
+                      setAlignmentStatusNote(null);
+                      return;
+                    }
+                    const tokensK = Math.round(snapshot.tokens / 1000);
+                    const maxTokensK = Math.round(snapshot.maxTokensPerMinute / 1000);
+                    setAlignmentStatusNote(
+                      `Pacing: waiting ${Math.ceil(snapshot.waitMs / 1000)}s (RPM: ${snapshot.requests}/${snapshot.maxRequestsPerMinute} | TPM: ${tokensK}K/${maxTokensK}K)`
+                    );
+                  },
+                });
 
           // Mark completed & update segments
           updateCurrentProject((prev) => {
@@ -310,8 +418,168 @@ export const App: React.FC = () => {
     [currentProject, settings, updateCurrentProject]
   );
 
+  const runEmbeddingQueue = async (batchIndices: number[]) => {
+    if (
+      !currentProject ||
+      !currentProject.enDoc ||
+      !currentProject.faDoc ||
+      !isProviderConfigured(settings)
+    ) {
+      setIsSettingsOpen(true);
+      return;
+    }
+
+    const prepared = prepareEmbeddingAlignment(
+      currentProject.enDoc.normalizedText,
+      currentProject.faDoc.normalizedText
+    );
+    setEmbeddingSentences({
+      enSentences: prepared.enSentences,
+      faSentences: prepared.faSentences,
+    });
+
+    const existingBatches =
+      embeddingBatches.length === prepared.batches.length ? embeddingBatches : prepared.batches;
+    setEmbeddingBatches(existingBatches);
+
+    if (embeddingVectorsRef.current.en.length !== prepared.enSentences.length) {
+      embeddingVectorsRef.current.en = new Array(prepared.enSentences.length);
+    }
+    if (embeddingVectorsRef.current.fa.length !== prepared.faSentences.length) {
+      embeddingVectorsRef.current.fa = new Array(prepared.faSentences.length);
+    }
+
+    setIsRunningAlignment(true);
+    setIsPausedAlignment(false);
+    setAlignmentStatusNote(null);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const queue = [...batchIndices];
+    const modelId = getResolvedModelId(settings);
+
+    while (queue.length > 0 && !controller.signal.aborted) {
+      const batchIndex = queue.shift();
+      if (batchIndex === undefined) break;
+
+      const batch =
+        existingBatches.find((item) => item.index === batchIndex) ??
+        prepared.batches.find((item) => item.index === batchIndex);
+      if (!batch) continue;
+
+      setEmbeddingBatches((prev) =>
+        prev.map((item) =>
+          item.index === batchIndex
+            ? { ...item, status: 'processing', attempts: item.attempts + 1, error: undefined }
+            : item
+        )
+      );
+
+      setAlignmentStatusNote(
+        `Embedding batch ${batchIndex + 1}/${prepared.batches.length}...`
+      );
+
+      const sentences =
+        batch.side === 'en'
+          ? prepared.enSentences.slice(batch.sentenceStart, batch.sentenceEnd)
+          : prepared.faSentences.slice(batch.sentenceStart, batch.sentenceEnd);
+
+      try {
+        const vectors = await embedSentencesBatch({
+          baseUrl: settings.ollamaBaseUrl,
+          modelId,
+          inputs: sentences,
+          signal: controller.signal,
+        });
+
+        if (batch.side === 'en') {
+          vectors.forEach((vector, offset) => {
+            embeddingVectorsRef.current.en[batch.sentenceStart + offset] = vector;
+          });
+        } else {
+          vectors.forEach((vector, offset) => {
+            embeddingVectorsRef.current.fa[batch.sentenceStart + offset] = vector;
+          });
+        }
+
+        setEmbeddingBatches((prev) =>
+          prev.map((item) =>
+            item.index === batchIndex
+              ? { ...item, status: 'completed', error: undefined }
+              : item
+          )
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setEmbeddingBatches((prev) =>
+            prev.map((item) =>
+              item.index === batchIndex ? { ...item, status: 'pending' } : item
+            )
+          );
+          break;
+        }
+
+        const errorMsg =
+          err instanceof Error ? err.message : String(err);
+        setEmbeddingBatches((prev) =>
+          prev.map((item) =>
+            item.index === batchIndex
+              ? { ...item, status: 'failed', error: errorMsg || OLLAMA_CONNECTION_ERROR }
+              : item
+          )
+        );
+      }
+    }
+
+    if (!controller.signal.aborted) {
+      setEmbeddingBatches((prev) => {
+        const allCompleted =
+          prev.length > 0 &&
+          prev.every((item) => item.status === 'completed');
+
+        if (allCompleted) {
+          const enVectors = embeddingVectorsRef.current.en;
+          const faVectors = embeddingVectorsRef.current.fa;
+          if (
+            enVectors.length === prepared.enSentences.length &&
+            faVectors.length === prepared.faSentences.length &&
+            enVectors.every(Boolean) &&
+            faVectors.every(Boolean)
+          ) {
+            const segments = alignSentencesWithDP(
+              prepared.enSentences,
+              enVectors,
+              prepared.faSentences,
+              faVectors
+            );
+            updateCurrentProject((projectPrev) => ({
+              ...projectPrev,
+              segments,
+              chunks: projectPrev.chunks,
+            }));
+            setAlignmentStatusNote(
+              `Embedding alignment complete — ${segments.length.toLocaleString()} sentence pairs generated.`
+            );
+          }
+        }
+        return prev;
+      });
+    }
+
+    setIsRunningAlignment(false);
+    abortControllerRef.current = null;
+  };
+
   const handleStartOrResumeAlignment = () => {
     if (!currentProject) return;
+    if (settings.provider === 'ollama-embed') {
+      void runEmbeddingQueue(
+        embeddingBatches
+          .filter((batch) => batch.status === 'pending' || batch.status === 'failed')
+          .map((batch) => batch.index)
+      );
+      return;
+    }
     const pendingOrFailed = currentProject.chunks
       .filter((c) => c.status === 'pending' || c.status === 'failed')
       .map((c) => c.index);
@@ -329,6 +597,13 @@ export const App: React.FC = () => {
 
   const handleRetryFailed = () => {
     if (!currentProject) return;
+    if (settings.provider === 'ollama-embed') {
+      const failedIndices = embeddingBatches
+        .filter((batch) => batch.status === 'failed')
+        .map((batch) => batch.index);
+      void runEmbeddingQueue(failedIndices);
+      return;
+    }
     const failedIndices = currentProject.chunks
       .filter((c) => c.status === 'failed')
       .map((c) => c.index);
@@ -336,10 +611,27 @@ export const App: React.FC = () => {
   };
 
   const handleRetrySingleChunk = (chunkIndex: number) => {
+    if (settings.provider === 'ollama-embed') {
+      void runEmbeddingQueue([chunkIndex]);
+      return;
+    }
     void runAlignmentQueue([chunkIndex]);
   };
 
   const handleResetAllChunks = () => {
+    if (settings.provider === 'ollama-embed' && currentProject?.enDoc && currentProject.faDoc) {
+      const prepared = prepareEmbeddingAlignment(
+        currentProject.enDoc.normalizedText,
+        currentProject.faDoc.normalizedText
+      );
+      setEmbeddingSentences({
+        enSentences: prepared.enSentences,
+        faSentences: prepared.faSentences,
+      });
+      setEmbeddingBatches(prepared.batches);
+      updateCurrentProject((prev) => ({ ...prev, segments: [] }));
+      return;
+    }
     updateCurrentProject((prev) => ({
       ...prev,
       chunks: prev.chunks.map((c) => ({
@@ -355,7 +647,12 @@ export const App: React.FC = () => {
 
   const handleSaveSettings = (
     nextSettings: AppSettings,
-    projectMeta: { name: string; domain: string; sourceTitle: string }
+    projectMeta: {
+      name: string;
+      domain: string;
+      sourceTitle: string;
+      targetWordsPerChunk: number;
+    }
   ) => {
     setSettings(nextSettings);
     saveSettings(nextSettings);
@@ -364,6 +661,27 @@ export const App: React.FC = () => {
       name: projectMeta.name,
       domain: projectMeta.domain,
       sourceTitle: projectMeta.sourceTitle,
+      targetWordsPerChunk:
+        nextSettings.provider === 'ollama-llm'
+          ? projectMeta.targetWordsPerChunk
+          : prev.targetWordsPerChunk,
+      chunks:
+        nextSettings.provider === 'ollama-llm' &&
+        projectMeta.targetWordsPerChunk !== prev.targetWordsPerChunk &&
+        prev.enDoc &&
+        prev.faDoc
+          ? rechunkDocs(
+              prev.enDoc,
+              prev.faDoc,
+              projectMeta.targetWordsPerChunk,
+              prev.overlapRatio
+            )
+          : prev.chunks,
+      segments:
+        nextSettings.provider === 'ollama-llm' &&
+        projectMeta.targetWordsPerChunk !== prev.targetWordsPerChunk
+          ? []
+          : prev.segments,
     }));
   };
 
@@ -407,7 +725,8 @@ export const App: React.FC = () => {
         activeStep={currentProject.activeStep}
         onSelectStep={(step) => updateCurrentProject((p) => ({ ...p, activeStep: step }))}
         projectName={currentProject.name}
-        hasApiKey={Boolean(settings.apiKey.trim())}
+        provider={settings.provider}
+        isConfigured={isProviderConfigured(settings)}
         hasChunks={currentProject.chunks.length > 0}
         segmentCount={currentProject.segments.length}
         isSaving={isSaving}
@@ -430,6 +749,7 @@ export const App: React.FC = () => {
             faDoc={currentProject.faDoc}
             chunks={currentProject.chunks}
             costEstimate={costEstimate}
+            provider={settings.provider}
             targetWordsPerChunk={currentProject.targetWordsPerChunk}
             overlapRatio={currentProject.overlapRatio}
             onUploadDoc={handleUploadDoc}
@@ -443,15 +763,27 @@ export const App: React.FC = () => {
 
         {currentProject.activeStep === 'align' && (
           <AlignmentStep
+            provider={settings.provider}
             chunks={currentProject.chunks}
+            embeddingBatches={embeddingBatches}
+            enSentenceCount={embeddingSentences.enSentences.length}
+            faSentenceCount={embeddingSentences.faSentences.length}
+            hasDocs={Boolean(currentProject.enDoc && currentProject.faDoc)}
             segmentCount={currentProject.segments.length}
             isRunning={isRunningAlignment}
             isPaused={isPausedAlignment}
             statusNote={alignmentStatusNote}
-            concurrency={settings.concurrency}
+            concurrency={
+              settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled
+                ? 1
+                : settings.concurrency
+            }
+            lockConcurrency={
+              settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled
+            }
             modelId={getResolvedModelId(settings)}
             thinkingLevel={settings.thinkingLevel}
-            hasApiKey={Boolean(settings.apiKey.trim())}
+            isConfigured={isProviderConfigured(settings)}
             onChangeConcurrency={(n) => {
               setSettings((s) => {
                 saveSettings({ ...s, concurrency: n });
@@ -461,8 +793,8 @@ export const App: React.FC = () => {
             onStartOrResume={handleStartOrResumeAlignment}
             onPause={handlePauseAlignment}
             onRetryFailed={handleRetryFailed}
-            onRetrySingleChunk={handleRetrySingleChunk}
-            onResetAllChunks={handleResetAllChunks}
+            onRetrySingleItem={handleRetrySingleChunk}
+            onResetAll={handleResetAllChunks}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onProceedToProofread={() =>
               updateCurrentProject((p) => ({ ...p, activeStep: 'proofread' }))
@@ -500,6 +832,7 @@ export const App: React.FC = () => {
         projectName={currentProject.name}
         projectDomain={currentProject.domain}
         projectSourceTitle={currentProject.sourceTitle}
+        targetWordsPerChunk={currentProject.targetWordsPerChunk}
         onSave={handleSaveSettings}
       />
 

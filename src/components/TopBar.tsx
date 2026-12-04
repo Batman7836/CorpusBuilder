@@ -12,13 +12,14 @@ import {
   Table2,
   Upload,
 } from 'lucide-react';
-import type { StepId } from '../types/corpus';
+import type { AlignmentProvider, StepId } from '../types/corpus';
 
 interface TopBarProps {
   activeStep: StepId;
   onSelectStep: (step: StepId) => void;
   projectName: string;
-  hasApiKey: boolean;
+  provider: AlignmentProvider;
+  isConfigured: boolean;
   hasChunks: boolean;
   segmentCount: number;
   isSaving: boolean;
@@ -39,7 +40,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeStep,
   onSelectStep,
   projectName,
-  hasApiKey,
+  provider,
+  isConfigured,
   hasChunks,
   segmentCount,
   isSaving,
@@ -48,6 +50,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenSettings,
   onOpenProjects,
 }) => {
+  const unconfiguredLabel = provider === 'gemini' ? 'Set API Key' : 'Configure Ollama';
+  const providerBadge =
+    provider === 'ollama-llm'
+      ? 'Ollama LLM'
+      : provider === 'ollama-embed'
+      ? 'Ollama Embed'
+      : 'EN–FA';
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/90">
       <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
@@ -63,7 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   CorpusBuilder
                 </span>
                 <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300">
-                  EN–FA
+                  {providerBadge}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -145,17 +154,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             onClick={onOpenSettings}
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-              hasApiKey
+              isConfigured
                 ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
                 : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200'
             }`}
           >
-            {hasApiKey ? (
+            {isConfigured ? (
               <Settings className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
             ) : (
               <KeyRound className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
             )}
-            <span>{hasApiKey ? 'Settings' : 'Set API Key'}</span>
+            <span>{isConfigured ? 'Settings' : unconfiguredLabel}</span>
           </button>
 
           <button

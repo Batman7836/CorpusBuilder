@@ -11,7 +11,7 @@ import {
   UploadCloud,
   XCircle,
 } from 'lucide-react';
-import type { ChunkPair, CostEstimate, SourceDocument } from '../types/corpus';
+import type { AlignmentProvider, ChunkPair, CostEstimate, SourceDocument } from '../types/corpus';
 import { parseUploadedFile, type ParseProgress } from '../utils/parsers';
 
 interface UploadChunkStepProps {
@@ -19,6 +19,7 @@ interface UploadChunkStepProps {
   faDoc: SourceDocument | null;
   chunks: ChunkPair[];
   costEstimate: CostEstimate | null;
+  provider: AlignmentProvider;
   targetWordsPerChunk: number;
   overlapRatio: number;
   onUploadDoc: (lang: 'en' | 'fa', doc: SourceDocument) => void;
@@ -32,6 +33,7 @@ export const UploadChunkStep: React.FC<UploadChunkStepProps> = ({
   faDoc,
   chunks,
   costEstimate,
+  provider,
   targetWordsPerChunk,
   overlapRatio,
   onUploadDoc,
@@ -287,12 +289,12 @@ export const UploadChunkStep: React.FC<UploadChunkStepProps> = ({
                 <span>Target EN words / chunk:</span>
                 <input
                   type="number"
-                  min={300}
+                  min={100}
                   max={3500}
-                  step={100}
+                  step={50}
                   value={targetWordsPerChunk}
                   onChange={(e) =>
-                    onUpdateChunkConfig(Number(e.target.value) || 1600, overlapRatio)
+                    onUpdateChunkConfig(Number(e.target.value) || 400, overlapRatio)
                   }
                   className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
@@ -358,15 +360,25 @@ export const UploadChunkStep: React.FC<UploadChunkStepProps> = ({
               <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 dark:border-indigo-900/60 dark:bg-indigo-950/30">
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
                   <Coins className="h-3.5 w-3.5" />
-                  <span>Est. Total Cost ({costEstimate.modelId})</span>
+                  <span>
+                    {provider === 'gemini'
+                      ? `Est. Total Cost (${costEstimate.modelId})`
+                      : `Local Offline (${provider === 'ollama-llm' ? 'Ollama LLM' : 'Ollama Embed'})`}
+                  </span>
                 </div>
                 <p className="mt-1 text-xl font-bold text-indigo-900 dark:text-indigo-100">
-                  ${costEstimate.estimatedTotalCostUsd.toFixed(4)}
+                  {provider === 'gemini'
+                    ? `$${costEstimate.estimatedTotalCostUsd.toFixed(4)}`
+                    : '$0.00 (Free)'}
                 </p>
                 <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
-                  {costEstimate.isExactModelPricing
-                    ? 'Based on gemini-3.5-flash-lite rates'
-                    : 'Estimated using flash-lite reference rate'}
+                  {provider === 'gemini'
+                    ? costEstimate.isExactModelPricing
+                      ? 'Based on gemini-3.5-flash-lite rates'
+                      : 'Estimated using flash-lite reference rate'
+                    : provider === 'ollama-embed'
+                    ? 'Step 2 embeds full sentences in 64-sentence batches'
+                    : 'Running locally via Ollama (no cloud API cost)'}
                 </p>
               </div>
             </div>

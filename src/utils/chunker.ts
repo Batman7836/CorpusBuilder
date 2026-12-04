@@ -121,7 +121,7 @@ export function buildProportionalChunks(
   const cleanFa = faText.trim();
   if (!cleanEn || !cleanFa) return [];
 
-  const clampedTarget = Math.max(200, Math.min(4000, targetWordsPerChunk));
+  const clampedTarget = Math.max(100, Math.min(4000, targetWordsPerChunk));
   const clampedOverlap = Math.max(0, Math.min(0.4, overlapRatio));
 
   const enUnits = splitTextIntoSentenceUnits(cleanEn, 'en');
