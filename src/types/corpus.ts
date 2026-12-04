@@ -70,6 +70,8 @@ export interface AlignedSegmentDraft {
 export interface AlignedSegment extends AlignedSegmentDraft {
   id: string;
   chunkIndex: number;
+  chapterId?: string;
+  chapterTitle?: string;
 }
 
 export interface ChunkPair {
@@ -131,6 +133,35 @@ export interface CorpusProject {
   faDoc: SourceDocument | null;
   chunks: ChunkPair[];
   segments: AlignedSegment[];
+}
+
+export interface Project {
+  id: string;
+  title: string;
+  domain: string;
+  sourceMetadata: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ChapterStatus = 'draft' | 'aligning' | 'aligned' | 'proofread' | 'error';
+
+export interface Chapter {
+  id: string;
+  projectId: string;
+  order: number;
+  title: string;
+  enFileName: string;
+  faFileName: string;
+  status: ChapterStatus;
+  segments: AlignedSegment[];
+  updatedAt: number;
+  enDoc?: SourceDocument | null;
+  faDoc?: SourceDocument | null;
+  chunks?: ChunkPair[];
+  targetWordsPerChunk?: number;
+  overlapRatio?: number;
+  activeStep?: StepId;
 }
 
 export type MergeMode = 'both' | 'en' | 'fa';

@@ -99,6 +99,7 @@ export function escapeXml(value: string): string {
 export interface TmxExportOptions {
   domain: string;
   sourceTitle: string;
+  sectionTitle?: string;
   includeEmpty?: boolean;
   creationToolVersion?: string;
 }
@@ -127,6 +128,7 @@ export function buildTmx14b(
       `    <tu creationdate="${creationDate}">\n` +
         `      <prop type="x-Domain">${escapeXml(domain)}</prop>\n` +
         `      <prop type="x-Source">${escapeXml(sourceTitle)}</prop>\n` +
+        `      <prop type="x-Section">${escapeXml(seg.chapterTitle ?? options.sectionTitle ?? '')}</prop>\n` +
         `      <tuv xml:lang="en-US">\n` +
         `        <seg>${escapeXml(en)}</seg>\n` +
         `      </tuv>\n` +

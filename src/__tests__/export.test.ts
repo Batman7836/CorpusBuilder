@@ -52,7 +52,11 @@ describe('Export Module (AntPConc & TMX 1.4b)', () => {
   });
 
   it('generates valid TMX 1.4b XML with domain and source metadata', () => {
-    const { xml, unitCount } = buildTmx14b(sampleSegments, {
+    const taggedSegments = sampleSegments.map((segment) => ({
+      ...segment,
+      chapterTitle: 'Preface & Introduction',
+    }));
+    const { xml, unitCount } = buildTmx14b(taggedSegments, {
       domain: 'Literature',
       sourceTitle: 'The Clockmaker',
       includeEmpty: false,
@@ -63,6 +67,7 @@ describe('Export Module (AntPConc & TMX 1.4b)', () => {
     expect(xml).toContain('<tmx version="1.4">');
     expect(xml).toContain('<prop type="x-Domain">Literature</prop>');
     expect(xml).toContain('<prop type="x-Source">The Clockmaker</prop>');
+    expect(xml).toContain('<prop type="x-Section">Preface &amp; Introduction</prop>');
     expect(xml).toContain('<tuv xml:lang="en-US">');
     expect(xml).toContain('<tuv xml:lang="fa-IR">');
   });

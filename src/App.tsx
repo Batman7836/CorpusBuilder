@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlignmentStep } from './components/AlignmentStep';
 import { ExportStep } from './components/ExportStep';
-import { ProjectsModal } from './components/ProjectsModal';
 import { ProofreadStep } from './components/ProofreadStep';
 import { SettingsModal } from './components/SettingsModal';
 import { TopBar } from './components/TopBar';
 import { UploadChunkStep } from './components/UploadChunkStep';
+import { ChapterSidebar } from './components/ChapterSidebar';
+import { ProjectsDashboard } from './components/ProjectsDashboard';
 import {
-  createNewProject,
-  deleteProject as deleteProjectFromDb,
-  getActiveProjectId,
+  createChapter,
+  createProject,
+  deleteChapter as deleteChapterFromDb,
   getResolvedModelId,
   isProviderConfigured,
+  listChapters,
   listProjects,
   loadSettings,
+  saveChapter,
   saveProject as saveProjectToDb,
   saveSettings,
   setActiveProjectId as setActiveProjectIdInStorage,
@@ -29,9 +32,11 @@ import {
 import type {
   AlignedSegment,
   AppSettings,
+  Chapter,
   ChunkPair,
   CorpusProject,
   EmbeddingBatchJob,
+  Project,
   SourceDocument,
 } from './types/corpus';
 import { buildProportionalChunks, calculateCostEstimate } from './utils/chunker';
@@ -41,11 +46,14 @@ import { SAMPLE_EN_TEXT, SAMPLE_FA_TEXT } from './utils/sampleCorpus';
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
-  const [projects, setProjects] = useState<CorpusProject[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [chaptersByProject, setChaptersByProject] = useState<Record<string, Chapter[]>>({});
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [activeProject, setActiveProject] = useState<Project | null>(null);
+  const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
   const [currentProject, setCurrentProject] = useState<CorpusProject | null>(null);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isProjectsOpen, setIsProjectsOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   // Alignment runner state
@@ -105,32 +113,33 @@ export const App: React.FC = () => {
     currentProject?.faDoc?.normalizedText,
   ]);
 
-  // Load projects from IndexedDB on startup
+  const refreshProjects = useCallback(async () => {
+    const loaded = await listProjects();
+    const grouped = await Promise.all(
+      loaded.map(async (project) => [project.id, await listChapters(project.id)] as const)
+    );
+    setProjects(loaded);
+    setChaptersByProject(Object.fromEntries(grouped));
+  }, []);
+
+  // Load projects from IndexedDB on startup; the dashboard is the landing view.
   useEffect(() => {
     let isMounted = true;
-    (async () => {
-      try {
-        let loaded = await listProjects();
-        if (loaded.length === 0) {
-          const initProj = createNewProject('Demo EN-FA Corpus', settings.domain, settings.sourceTitle);
-          await saveProjectToDb(initProj);
-          loaded = [initProj];
-        }
-        if (!isMounted) return;
-
-        setProjects(loaded);
-        const storedActiveId = getActiveProjectId();
-        const active = loaded.find((p) => p.id === storedActiveId) ?? loaded[0];
-        setCurrentProject(active);
-        setActiveProjectIdInStorage(active.id);
-      } catch (err) {
-        console.error('Failed to load project database:', err);
-      }
-    })();
+    listProjects()
+      .then((loaded) => {
+        if (isMounted) setProjects(loaded);
+        return Promise.all(
+          loaded.map(async (project) => [project.id, await listChapters(project.id)] as const)
+        );
+      })
+      .then((grouped) => {
+        if (isMounted) setChaptersByProject(Object.fromEntries(grouped));
+      })
+      .catch((err) => console.error('Failed to load project database:', err));
     return () => {
       isMounted = false;
     };
-  }, [settings.domain, settings.sourceTitle]);
+  }, []);
 
   // Auto-save project changes to IndexedDB
   const updateCurrentProject = useCallback(
@@ -138,14 +147,49 @@ export const App: React.FC = () => {
       setCurrentProject((prev) => {
         if (!prev) return null;
         const next = updater(prev);
+        const chapter = chapters.find((item) => item.id === prev.id);
+        if (!chapter) return next;
+        const savedChapter: Chapter = {
+          ...chapter,
+          enFileName: next.enDoc?.fileName ?? chapter.enFileName,
+          faFileName: next.faDoc?.fileName ?? chapter.faFileName,
+          enDoc: next.enDoc,
+          faDoc: next.faDoc,
+          chunks: next.chunks,
+          segments: next.segments,
+          status:
+            chapter.status === 'proofread'
+              ? 'proofread'
+              : next.chunks.some((chunk) => chunk.status === 'processing')
+                ? 'aligning'
+                : next.chunks.some((chunk) => chunk.status === 'failed')
+                  ? 'error'
+                  : next.segments.length > 0
+                    ? 'aligned'
+                    : next.enDoc !== prev.enDoc || next.faDoc !== prev.faDoc
+                      ? 'draft'
+                      : chapter.status,
+          targetWordsPerChunk: next.targetWordsPerChunk,
+          overlapRatio: next.overlapRatio,
+          activeStep: next.activeStep,
+          updatedAt: Date.now(),
+        };
+        setChapters((items) => items.map((item) => item.id === savedChapter.id ? savedChapter : item));
+        setChaptersByProject((items) => ({
+          ...items,
+          [savedChapter.projectId]: (items[savedChapter.projectId] ?? []).map((item) =>
+            item.id === savedChapter.id ? savedChapter : item
+          ),
+        }));
         setIsSaving(true);
-        saveProjectToDb(next)
-          .catch((err) => console.error('Failed to auto-save project:', err))
+        saveChapter(savedChapter)
+          .then(() => setActiveProject((project) => project ? { ...project, updatedAt: Date.now() } : project))
+          .catch((err) => console.error('Failed to auto-save chapter:', err))
           .finally(() => setIsSaving(false));
         return next;
       });
     },
-    []
+    [chapters]
   );
 
   // Recalculate chunks when docs or chunk parameters change
@@ -167,7 +211,28 @@ export const App: React.FC = () => {
     []
   );
 
+  const handleSetChapterTitle = (title: string) => {
+    const chapter = chapters.find((item) => item.id === activeChapterId);
+    if (!chapter || !activeProject) return;
+    const updated = { ...chapter, title, updatedAt: Date.now() };
+    setChapters((items) => items.map((item) => item.id === updated.id ? updated : item));
+    setChaptersByProject((items) => ({
+      ...items,
+      [activeProject.id]: (items[activeProject.id] ?? []).map((item) => item.id === updated.id ? updated : item),
+    }));
+    void saveChapter(updated).catch((error) => console.error('Failed to save section name:', error));
+  };
+
   const handleUploadDoc = (lang: 'en' | 'fa', doc: SourceDocument) => {
+    const chapter = chapters.find((item) => item.id === activeChapterId);
+    if (chapter?.title === 'New Section') {
+      const suggestedTitle = doc.fileName
+        .replace(/\.[^.]+$/, '')
+        .replace(/(?:[_\s.-]+)(?:en|fa|english|persian|farsi)$/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim();
+      if (suggestedTitle) handleSetChapterTitle(suggestedTitle);
+    }
     updateCurrentProject((prev) => {
       const nextEn = lang === 'en' ? doc : prev.enDoc;
       const nextFa = lang === 'fa' ? doc : prev.faDoc;
@@ -412,6 +477,13 @@ export const App: React.FC = () => {
 
       await Promise.all(workers);
 
+      if (!controller.signal.aborted) {
+        updateCurrentProject((prev) =>
+          prev.chunks.length > 0 && prev.chunks.every((chunk) => chunk.status === 'completed')
+            ? { ...prev, activeStep: 'proofread' }
+            : prev
+        );
+      }
       setIsRunningAlignment(false);
       abortControllerRef.current = null;
     },
@@ -555,6 +627,7 @@ export const App: React.FC = () => {
             updateCurrentProject((projectPrev) => ({
               ...projectPrev,
               segments,
+              activeStep: 'proofread',
               chunks: projectPrev.chunks,
             }));
             setAlignmentStatusNote(
@@ -656,6 +729,19 @@ export const App: React.FC = () => {
   ) => {
     setSettings(nextSettings);
     saveSettings(nextSettings);
+    if (activeProject) {
+      const updatedProject = {
+        ...activeProject,
+        title: projectMeta.name,
+        domain: projectMeta.domain,
+        sourceMetadata: projectMeta.sourceTitle,
+      };
+      setActiveProject(updatedProject);
+      setProjects((items) => items.map((item) => item.id === updatedProject.id ? updatedProject : item));
+      void saveProjectToDb(updatedProject).catch((err) =>
+        console.error('Failed to save project metadata:', err)
+      );
+    }
     updateCurrentProject((prev) => ({
       ...prev,
       name: projectMeta.name,
@@ -685,166 +771,355 @@ export const App: React.FC = () => {
     }));
   };
 
-  const handleCreateProject = (name: string) => {
-    const proj = createNewProject(name, settings.domain, settings.sourceTitle);
-    saveProjectToDb(proj).catch((err) => console.error('Failed to create project:', err));
-    setProjects((prev) => [proj, ...prev]);
-    setCurrentProject(proj);
-    setActiveProjectIdInStorage(proj.id);
+  const toWorkspaceProject = (project: Project, chapter: Chapter): CorpusProject => ({
+    id: chapter.id,
+    name: project.title,
+    domain: project.domain,
+    sourceTitle: project.sourceMetadata,
+    createdAt: project.createdAt,
+    updatedAt: chapter.updatedAt,
+    activeStep: chapter.activeStep ?? 'upload',
+    targetWordsPerChunk: chapter.targetWordsPerChunk ?? 1600,
+    overlapRatio: chapter.overlapRatio ?? 0.15,
+    enDoc: chapter.enDoc ?? null,
+    faDoc: chapter.faDoc ?? null,
+    chunks: chapter.chunks ?? [],
+    segments: chapter.segments,
+  });
+
+  const activateProject = async (project: Project) => {
+    let projectChapters = await listChapters(project.id);
+    if (projectChapters.length === 0) {
+      const firstChapter = createChapter(project.id, 0);
+      await saveChapter(firstChapter);
+      projectChapters = [firstChapter];
+    }
+    const chapter = projectChapters[0];
+    setActiveProject(project);
+    setActiveProjectIdInStorage(project.id);
+    setChapters(projectChapters);
+    setChaptersByProject((items) => ({ ...items, [project.id]: projectChapters }));
+    setActiveChapterId(chapter.id);
+    setCurrentProject(toWorkspaceProject(project, chapter));
   };
 
-  const handleDeleteProject = (id: string) => {
-    deleteProjectFromDb(id).catch((err) => console.error('Failed to delete project:', err));
-    const nextList = projects.filter((p) => p.id !== id);
-    setProjects(nextList);
-    if (currentProject?.id === id && nextList.length > 0) {
-      setCurrentProject(nextList[0]);
-      setActiveProjectIdInStorage(nextList[0].id);
+  const handleCreateProject = async (title: string, domain: string, sourceMetadata: string) => {
+    const project = createProject(title, domain, sourceMetadata);
+    await saveProjectToDb(project);
+    setProjects((items) => [project, ...items]);
+    await activateProject(project);
+    await refreshProjects();
+  };
+
+  const handleOpenProject = (project: Project) => {
+    void activateProject(project).catch((error) =>
+      window.alert(`Could not open project: ${error instanceof Error ? error.message : String(error)}`)
+    );
+  };
+
+  const handleBackToProjects = () => {
+    if (isRunningAlignment) return;
+    setActiveProject(null);
+    setChapters([]);
+    setActiveChapterId(null);
+    setCurrentProject(null);
+    void refreshProjects().catch((error) => console.error('Failed to refresh projects:', error));
+  };
+
+  const handleAddChapter = async () => {
+    if (!activeProject || isRunningAlignment) return;
+    const chapter = createChapter(activeProject.id, chapters.length);
+    await saveChapter(chapter);
+    setChapters((items) => [...items, chapter]);
+    setChaptersByProject((items) => ({
+      ...items,
+      [activeProject.id]: [...(items[activeProject.id] ?? []), chapter],
+    }));
+    setActiveChapterId(chapter.id);
+    setCurrentProject(toWorkspaceProject(activeProject, chapter));
+  };
+
+  const handleSelectChapter = (chapter: Chapter) => {
+    if (!activeProject || isRunningAlignment) return;
+    setActiveChapterId(chapter.id);
+    setCurrentProject(toWorkspaceProject(activeProject, chapter));
+  };
+
+  const handleRenameChapter = async (chapter: Chapter) => {
+    if (isRunningAlignment) return;
+    const title = window.prompt('Section name', chapter.title)?.trim();
+    if (!title || title === chapter.title) return;
+    const updated = { ...chapter, title, updatedAt: Date.now() };
+    await saveChapter(updated);
+    setChapters((items) => items.map((item) => item.id === chapter.id ? updated : item));
+    setChaptersByProject((items) => ({
+      ...items,
+      [chapter.projectId]: (items[chapter.projectId] ?? []).map((item) => item.id === chapter.id ? updated : item),
+    }));
+  };
+
+  const handleMoveChapter = async (chapter: Chapter, direction: -1 | 1) => {
+    if (isRunningAlignment) return;
+    const index = chapters.findIndex((item) => item.id === chapter.id);
+    const targetIndex = index + direction;
+    if (index < 0 || targetIndex < 0 || targetIndex >= chapters.length) return;
+    const reordered = [...chapters];
+    [reordered[index], reordered[targetIndex]] = [reordered[targetIndex], reordered[index]];
+    const normalized = reordered.map((item, order) => ({ ...item, order }));
+    await Promise.all(normalized.map(saveChapter));
+    setChapters(normalized);
+    setChaptersByProject((items) => ({ ...items, [chapter.projectId]: normalized }));
+  };
+
+  const handleRealignChapter = async (chapter: Chapter) => {
+    if (isRunningAlignment) return;
+    const reset: Chapter = {
+      ...chapter,
+      status: 'draft',
+      segments: [],
+      activeStep: chapter.enDoc && chapter.faDoc ? 'align' : 'upload',
+      chunks: (chapter.chunks ?? []).map((chunk) => ({
+        ...chunk,
+        status: 'pending',
+        segments: undefined,
+        error: undefined,
+        attempts: 0,
+      })),
+    };
+    await saveChapter(reset);
+    setChapters((items) => items.map((item) => item.id === chapter.id ? reset : item));
+    setChaptersByProject((items) => ({
+      ...items,
+      [chapter.projectId]: (items[chapter.projectId] ?? []).map((item) => item.id === chapter.id ? reset : item),
+    }));
+    if (activeProject) setCurrentProject(toWorkspaceProject(activeProject, reset));
+    setActiveChapterId(reset.id);
+  };
+
+  const handleDeleteChapter = async (chapter: Chapter) => {
+    if (isRunningAlignment) return;
+    if (!window.confirm(`Delete section "${chapter.title}"? This cannot be undone.`)) return;
+    await deleteChapterFromDb(chapter.id);
+    const remaining = chapters
+      .filter((item) => item.id !== chapter.id)
+      .map((item, order) => ({ ...item, order }));
+    await Promise.all(remaining.map(saveChapter));
+    setChapters(remaining);
+    setChaptersByProject((items) => ({ ...items, [chapter.projectId]: remaining }));
+    if (activeChapterId === chapter.id) {
+      const next = remaining[0] ?? null;
+      setActiveChapterId(next?.id ?? null);
+      setCurrentProject(activeProject && next ? toWorkspaceProject(activeProject, next) : null);
     }
   };
 
-  const handleSelectProject = (id: string) => {
-    const proj = projects.find((p) => p.id === id);
-    if (proj) {
-      setCurrentProject(proj);
-      setActiveProjectIdInStorage(proj.id);
+  const handleUpdateCombinedSegments = (segments: AlignedSegment[]) => {
+    const grouped = new Map<string, AlignedSegment[]>();
+    for (const segment of segments) {
+      const chapterId = segment.chapterId;
+      if (!chapterId) continue;
+      const list = grouped.get(chapterId) ?? [];
+      list.push({ ...segment, chapterId: undefined, chapterTitle: undefined });
+      grouped.set(chapterId, list);
+    }
+    const updated = chapters.map((chapter) => ({
+      ...chapter,
+      segments: grouped.get(chapter.id) ?? (chapter.segments.length ? [] : chapter.segments),
+    }));
+    setChapters(updated);
+    setChaptersByProject((items) => activeProject
+      ? { ...items, [activeProject.id]: updated }
+      : items);
+    for (const chapter of updated) {
+      if (grouped.has(chapter.id) || chapter.segments.length > 0) {
+        void saveChapter(chapter).catch((error) => console.error('Failed to save proofread edits:', error));
+      }
+    }
+    const current = updated.find((chapter) => chapter.id === activeChapterId);
+    if (current && currentProject) {
+      setCurrentProject({ ...currentProject, segments: current.segments });
     }
   };
 
-  if (!currentProject) {
+  if (!activeProject) {
     return (
-      <div className="flex h-screen items-center justify-center bg-slate-50 dark:bg-slate-950">
-        <div className="text-center text-xs text-slate-500">Loading CorpusBuilder workspace…</div>
+      <div className="min-h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <ProjectsDashboard
+          projects={projects}
+          chaptersByProject={chaptersByProject}
+          onOpenProject={handleOpenProject}
+          onCreateProject={handleCreateProject}
+          onRefresh={refreshProjects}
+        />
       </div>
     );
   }
 
+  const activeChapter = chapters.find((chapter) => chapter.id === activeChapterId) ?? null;
+  const combinedSegments = chapters.flatMap((chapter) =>
+    chapter.segments.map((segment) => ({
+      ...segment,
+      chapterId: chapter.id,
+      chapterTitle: chapter.title,
+    }))
+  );
+  const toggleProofread = () => {
+    if (!activeChapter) return;
+    const updated = {
+      ...activeChapter,
+      status: activeChapter.status === 'proofread' ? 'aligned' as const : 'proofread' as const,
+      updatedAt: Date.now(),
+    };
+    setChapters((items) => items.map((item) => item.id === updated.id ? updated : item));
+    setChaptersByProject((items) => ({ ...items, [updated.projectId]: chapters.map((item) => item.id === updated.id ? updated : item) }));
+    void saveChapter(updated).catch((error) => console.error('Failed to update proofreading status:', error));
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <TopBar
-        activeStep={currentProject.activeStep}
-        onSelectStep={(step) => updateCurrentProject((p) => ({ ...p, activeStep: step }))}
-        projectName={currentProject.name}
-        provider={settings.provider}
-        isConfigured={isProviderConfigured(settings)}
-        hasChunks={currentProject.chunks.length > 0}
-        segmentCount={currentProject.segments.length}
-        isSaving={isSaving}
-        theme={settings.theme}
-        onToggleTheme={() =>
-          setSettings((s) => {
-            const nextTheme = s.theme === 'dark' ? 'light' : 'dark';
-            saveSettings({ ...s, theme: nextTheme });
-            return { ...s, theme: nextTheme };
-          })
-        }
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenProjects={() => setIsProjectsOpen(true)}
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-950 dark:text-slate-100 lg:flex">
+      <ChapterSidebar
+        project={activeProject}
+        chapters={chapters}
+        activeChapterId={activeChapterId}
+        onBack={handleBackToProjects}
+        onSelect={handleSelectChapter}
+        onAdd={() => void handleAddChapter().catch((error) => window.alert(`Could not add chapter: ${String(error)}`))}
+        onRename={(chapter) => void handleRenameChapter(chapter).catch((error) => window.alert(`Could not rename chapter: ${String(error)}`))}
+        onMove={(chapter, direction) => void handleMoveChapter(chapter, direction).catch((error) => window.alert(`Could not reorder chapters: ${String(error)}`))}
+        onRealign={(chapter) => void handleRealignChapter(chapter).catch((error) => window.alert(`Could not reset chapter: ${String(error)}`))}
+        onDelete={(chapter) => void handleDeleteChapter(chapter).catch((error) => window.alert(`Could not delete chapter: ${String(error)}`))}
+        onExport={() => {
+          if (currentProject) updateCurrentProject((project) => ({ ...project, activeStep: 'export' }));
+        }}
       />
 
-      <main className="pb-12">
-        {currentProject.activeStep === 'upload' && (
-          <UploadChunkStep
-            enDoc={currentProject.enDoc}
-            faDoc={currentProject.faDoc}
-            chunks={currentProject.chunks}
-            costEstimate={costEstimate}
-            provider={settings.provider}
-            targetWordsPerChunk={currentProject.targetWordsPerChunk}
-            overlapRatio={currentProject.overlapRatio}
-            onUploadDoc={handleUploadDoc}
-            onLoadSample={handleLoadSample}
-            onUpdateChunkConfig={handleUpdateChunkConfig}
-            onProceedToAlign={() =>
-              updateCurrentProject((p) => ({ ...p, activeStep: 'align' }))
-            }
-          />
+      <section className="min-w-0 flex-1">
+        {currentProject && (
+          <>
+            <TopBar
+              activeStep={currentProject.activeStep}
+              onSelectStep={(step) => updateCurrentProject((project) => ({ ...project, activeStep: step }))}
+              projectName={activeProject.title}
+              provider={settings.provider}
+              isConfigured={isProviderConfigured(settings)}
+              hasChunks={currentProject.chunks.length > 0}
+              segmentCount={currentProject.segments.length}
+              isSaving={isSaving}
+              theme={settings.theme}
+              onToggleTheme={() =>
+                setSettings((current) => {
+                  const nextTheme = current.theme === 'dark' ? 'light' : 'dark';
+                  saveSettings({ ...current, theme: nextTheme });
+                  return { ...current, theme: nextTheme };
+                })
+              }
+              onOpenSettings={() => setIsSettingsOpen(true)}
+              onOpenProjects={handleBackToProjects}
+            />
+
+            <main className="pb-12">
+              {currentProject.activeStep === 'upload' && (
+                <UploadChunkStep
+                  enDoc={currentProject.enDoc}
+                  faDoc={currentProject.faDoc}
+                  chunks={currentProject.chunks}
+                  costEstimate={costEstimate}
+                  provider={settings.provider}
+                  targetWordsPerChunk={currentProject.targetWordsPerChunk}
+                  overlapRatio={currentProject.overlapRatio}
+                  sectionTitle={activeChapter?.title}
+                  onSectionTitleChange={handleSetChapterTitle}
+                  onUploadDoc={handleUploadDoc}
+                  onLoadSample={handleLoadSample}
+                  onUpdateChunkConfig={handleUpdateChunkConfig}
+                  onProceedToAlign={() => updateCurrentProject((project) => ({ ...project, activeStep: 'align' }))}
+                />
+              )}
+
+              {currentProject.activeStep === 'align' && (
+                <AlignmentStep
+                  provider={settings.provider}
+                  chunks={currentProject.chunks}
+                  embeddingBatches={embeddingBatches}
+                  enSentenceCount={embeddingSentences.enSentences.length}
+                  faSentenceCount={embeddingSentences.faSentences.length}
+                  hasDocs={Boolean(currentProject.enDoc && currentProject.faDoc)}
+                  segmentCount={currentProject.segments.length}
+                  isRunning={isRunningAlignment}
+                  isPaused={isPausedAlignment}
+                  statusNote={alignmentStatusNote}
+                  concurrency={settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled ? 1 : settings.concurrency}
+                  lockConcurrency={settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled}
+                  modelId={getResolvedModelId(settings)}
+                  thinkingLevel={settings.thinkingLevel}
+                  isConfigured={isProviderConfigured(settings)}
+                  onChangeConcurrency={(n) => {
+                    setSettings((current) => {
+                      saveSettings({ ...current, concurrency: n });
+                      return { ...current, concurrency: n };
+                    });
+                  }}
+                  onStartOrResume={handleStartOrResumeAlignment}
+                  onPause={handlePauseAlignment}
+                  onRetryFailed={handleRetryFailed}
+                  onRetrySingleItem={handleRetrySingleChunk}
+                  onResetAll={handleResetAllChunks}
+                  onOpenSettings={() => setIsSettingsOpen(true)}
+                  onProceedToProofread={() => updateCurrentProject((project) => ({ ...project, activeStep: 'proofread' }))}
+                />
+              )}
+
+              {currentProject.activeStep === 'proofread' && (
+                <ProofreadStep
+                  segments={currentProject.segments}
+                  combinedSegments={combinedSegments}
+                  onUpdateSegments={(nextSegments) => updateCurrentProject((project) => ({ ...project, segments: nextSegments }))}
+                  onUpdateCombinedSegments={handleUpdateCombinedSegments}
+                  chapterTitle={activeChapter?.title}
+                  enFileName={activeChapter?.enFileName}
+                  faFileName={activeChapter?.faFileName}
+                  isProofread={activeChapter?.status === 'proofread'}
+                  onToggleProofread={toggleProofread}
+                  onProceedToExport={() => updateCurrentProject((project) => ({ ...project, activeStep: 'export' }))}
+                />
+              )}
+
+              {currentProject.activeStep === 'export' && (
+                <ExportStep
+                  segments={currentProject.segments}
+                  chapters={chapters}
+                  activeChapterId={activeChapterId}
+                  projectName={activeProject.title}
+                  domain={activeProject.domain}
+                  sourceTitle={activeProject.title}
+                  onOpenSettings={() => setIsSettingsOpen(true)}
+                />
+              )}
+            </main>
+
+            <SettingsModal
+              isOpen={isSettingsOpen}
+              onClose={() => setIsSettingsOpen(false)}
+              settings={settings}
+              projectName={activeProject.title}
+              projectDomain={activeProject.domain}
+              projectSourceTitle={activeProject.sourceMetadata}
+              targetWordsPerChunk={currentProject.targetWordsPerChunk}
+              onSave={handleSaveSettings}
+            />
+          </>
         )}
 
-        {currentProject.activeStep === 'align' && (
-          <AlignmentStep
-            provider={settings.provider}
-            chunks={currentProject.chunks}
-            embeddingBatches={embeddingBatches}
-            enSentenceCount={embeddingSentences.enSentences.length}
-            faSentenceCount={embeddingSentences.faSentences.length}
-            hasDocs={Boolean(currentProject.enDoc && currentProject.faDoc)}
-            segmentCount={currentProject.segments.length}
-            isRunning={isRunningAlignment}
-            isPaused={isPausedAlignment}
-            statusNote={alignmentStatusNote}
-            concurrency={
-              settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled
-                ? 1
-                : settings.concurrency
-            }
-            lockConcurrency={
-              settings.provider === 'gemini' && settings.geminiRateLimitPacingEnabled
-            }
-            modelId={getResolvedModelId(settings)}
-            thinkingLevel={settings.thinkingLevel}
-            isConfigured={isProviderConfigured(settings)}
-            onChangeConcurrency={(n) => {
-              setSettings((s) => {
-                saveSettings({ ...s, concurrency: n });
-                return { ...s, concurrency: n };
-              });
-            }}
-            onStartOrResume={handleStartOrResumeAlignment}
-            onPause={handlePauseAlignment}
-            onRetryFailed={handleRetryFailed}
-            onRetrySingleItem={handleRetrySingleChunk}
-            onResetAll={handleResetAllChunks}
-            onOpenSettings={() => setIsSettingsOpen(true)}
-            onProceedToProofread={() =>
-              updateCurrentProject((p) => ({ ...p, activeStep: 'proofread' }))
-            }
-          />
+        {!currentProject && (
+          <div className="flex min-h-[50vh] items-center justify-center p-8 text-center">
+            <div>
+              <h2 className="text-lg font-semibold">No chapter selected</h2>
+              <p className="mt-1 text-sm text-slate-500">Add a chapter or section to this project to begin.</p>
+              <button onClick={() => void handleAddChapter()} className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white">Add Chapter / Section</button>
+            </div>
+          </div>
         )}
-
-        {currentProject.activeStep === 'proofread' && (
-          <ProofreadStep
-            segments={currentProject.segments}
-            onUpdateSegments={(nextSegments: AlignedSegment[]) =>
-              updateCurrentProject((p) => ({ ...p, segments: nextSegments }))
-            }
-            onProceedToExport={() =>
-              updateCurrentProject((p) => ({ ...p, activeStep: 'export' }))
-            }
-          />
-        )}
-
-        {currentProject.activeStep === 'export' && (
-          <ExportStep
-            segments={currentProject.segments}
-            projectName={currentProject.name}
-            domain={currentProject.domain}
-            sourceTitle={currentProject.sourceTitle}
-            onOpenSettings={() => setIsSettingsOpen(true)}
-          />
-        )}
-      </main>
-
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        settings={settings}
-        projectName={currentProject.name}
-        projectDomain={currentProject.domain}
-        projectSourceTitle={currentProject.sourceTitle}
-        targetWordsPerChunk={currentProject.targetWordsPerChunk}
-        onSave={handleSaveSettings}
-      />
-
-      <ProjectsModal
-        isOpen={isProjectsOpen}
-        onClose={() => setIsProjectsOpen(false)}
-        projects={projects}
-        activeProjectId={currentProject.id}
-        onSelectProject={handleSelectProject}
-        onCreateProject={handleCreateProject}
-        onDeleteProject={handleDeleteProject}
-      />
+      </section>
     </div>
   );
 };

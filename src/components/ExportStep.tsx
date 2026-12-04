@@ -5,6 +5,7 @@ import {
   FileCode2,
 } from 'lucide-react';
 import type { AlignedSegment } from '../types/corpus';
+import type { Chapter } from '../types/corpus';
 import {
   buildAntPConcZip,
   buildTmx14b,
@@ -15,6 +16,8 @@ import {
 
 interface ExportStepProps {
   segments: AlignedSegment[];
+  chapters?: Chapter[];
+  activeChapterId?: string | null;
   projectName: string;
   domain: string;
   sourceTitle: string;
@@ -23,6 +26,8 @@ interface ExportStepProps {
 
 export const ExportStep: React.FC<ExportStepProps> = ({
   segments,
+  chapters,
+  activeChapterId,
   projectName,
   domain,
   sourceTitle,
@@ -30,23 +35,42 @@ export const ExportStep: React.FC<ExportStepProps> = ({
 }) => {
   const [includeEmpty, setIncludeEmpty] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
+  const [scope, setScope] = useState<'all' | 'proofread' | 'current'>('all');
 
   const slug = useMemo(() => sanitizeProjectSlug(projectName), [projectName]);
+  const selectedChapters = useMemo(() => {
+    const ordered = [...(chapters ?? [])].sort((a, b) => a.order - b.order);
+    if (scope === 'proofread') return ordered.filter((chapter) => chapter.status === 'proofread');
+    if (scope === 'current') return ordered.filter((chapter) => chapter.id === activeChapterId);
+    return ordered;
+  }, [chapters, scope, activeChapterId]);
+  const selectedSegments = useMemo(
+    () =>
+      chapters
+        ? selectedChapters.flatMap((chapter) =>
+            chapter.segments.map((segment) => ({
+              ...segment,
+              chapterTitle: chapter.title,
+            }))
+          )
+        : segments,
+    [chapters, selectedChapters, segments]
+  );
 
   const antPConcPreview = useMemo(
-    () => prepareAntPConcLines(segments, projectName, includeEmpty),
-    [segments, projectName, includeEmpty]
+    () => prepareAntPConcLines(selectedSegments, projectName, includeEmpty),
+    [selectedSegments, projectName, includeEmpty]
   );
 
   const tmxResult = useMemo(
-    () => buildTmx14b(segments, { domain, sourceTitle, includeEmpty }),
-    [segments, domain, sourceTitle, includeEmpty]
+    () => buildTmx14b(selectedSegments, { domain, sourceTitle, includeEmpty }),
+    [selectedSegments, domain, sourceTitle, includeEmpty]
   );
 
   const handleDownloadAntPConc = async () => {
     setIsZipping(true);
     try {
-      const res = await buildAntPConcZip(segments, projectName, includeEmpty);
+      const res = await buildAntPConcZip(selectedSegments, projectName, includeEmpty);
       triggerBlobDownload(res.blob, res.fileName);
     } catch (err) {
       alert(`Failed to build AntPConc ZIP: ${err instanceof Error ? err.message : String(err)}`);
@@ -74,6 +98,18 @@ export const ExportStep: React.FC<ExportStepProps> = ({
       {/* Global Export Options */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-4">
+          <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+            Export scope
+            <select
+              value={scope}
+              onChange={(event) => setScope(event.target.value as typeof scope)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="all">All Chapters (in order)</option>
+              <option value="proofread">Proofread Chapters Only</option>
+              <option value="current">Current Chapter Only</option>
+            </select>
+          </label>
           <div className="flex items-center gap-3">
             <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200">
               <input
@@ -102,6 +138,9 @@ export const ExportStep: React.FC<ExportStepProps> = ({
               Edit in Settings
             </button>
           </div>
+          <p className="mt-4 rounded-lg bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200">
+            Exporting {selectedChapters.length} {selectedChapters.length === 1 ? 'chapter' : 'chapters'} · {selectedSegments.length.toLocaleString()} aligned segments
+          </p>
         </div>
       </div>
 

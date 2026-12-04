@@ -30,14 +30,29 @@ import {
 interface ProofreadStepProps {
   segments: AlignedSegment[];
   onUpdateSegments: (next: AlignedSegment[]) => void;
+  combinedSegments?: AlignedSegment[];
+  onUpdateCombinedSegments?: (next: AlignedSegment[]) => void;
+  chapterTitle?: string;
+  enFileName?: string;
+  faFileName?: string;
+  isProofread?: boolean;
+  onToggleProofread?: () => void;
   onProceedToExport: () => void;
 }
 
 export const ProofreadStep: React.FC<ProofreadStepProps> = ({
   segments,
   onUpdateSegments,
+  combinedSegments,
+  onUpdateCombinedSegments,
+  chapterTitle,
+  enFileName,
+  faFileName,
+  isProofread = false,
+  onToggleProofread,
   onProceedToExport,
 }) => {
+  const [view, setView] = useState<'chapter' | 'all'>('chapter');
   const [confidenceFilter, setConfidenceFilter] = useState<ConfidenceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [editingCell, setEditingCell] = useState<{ id: string; side: LanguageSide } | null>(null);
@@ -46,10 +61,19 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
 
   const parentRef = useRef<HTMLDivElement>(null);
 
+  const displaySegments = view === 'all' && combinedSegments ? combinedSegments : segments;
+  const commitSegments = (next: AlignedSegment[]) => {
+    if (view === 'all' && combinedSegments && onUpdateCombinedSegments) {
+      onUpdateCombinedSegments(next);
+    } else {
+      onUpdateSegments(next);
+    }
+  };
+
   // Filter segments while maintaining original array index mapping
   const filteredItems = useMemo(
-    () => filterSegments(segments, confidenceFilter, searchQuery),
-    [segments, confidenceFilter, searchQuery]
+    () => filterSegments(displaySegments, confidenceFilter, searchQuery),
+    [displaySegments, confidenceFilter, searchQuery]
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -65,19 +89,19 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
     let medium = 0;
     let low = 0;
     let empty = 0;
-    for (const s of segments) {
+    for (const s of displaySegments) {
       if (s.confidence === 'high') high++;
       else if (s.confidence === 'medium') medium++;
       else if (s.confidence === 'low') low++;
 
       if (!s.en.trim() || !s.fa.trim()) empty++;
     }
-    return { total: segments.length, high, medium, low, empty };
-  }, [segments]);
+    return { total: displaySegments.length, high, medium, low, empty };
+  }, [displaySegments]);
 
   const handleCellBlur = (segmentId: string, side: LanguageSide) => {
     if (!editingCell || editingCell.id !== segmentId || editingCell.side !== side) return;
-    const next = segments.map((s) => {
+    const next = displaySegments.map((s) => {
       if (s.id === segmentId) {
         return {
           ...s,
@@ -86,43 +110,93 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
       }
       return s;
     });
-    onUpdateSegments(next);
+    commitSegments(next);
     setEditingCell(null);
   };
 
   const handleConfidenceChange = (segmentId: string, conf: ConfidenceLevel) => {
-    const next = segments.map((s) => (s.id === segmentId ? { ...s, confidence: conf } : s));
-    onUpdateSegments(next);
+    const next = displaySegments.map((s) => (s.id === segmentId ? { ...s, confidence: conf } : s));
+    commitSegments(next);
   };
 
   const handleMerge = (origIndex: number, mode: MergeMode) => {
-    const next = mergeRowDown(segments, origIndex, mode);
-    onUpdateSegments(next);
+    if (view === 'all' && displaySegments[origIndex]?.chapterId !== displaySegments[origIndex + 1]?.chapterId) return;
+    const next = mergeRowDown(displaySegments, origIndex, mode);
+    commitSegments(next);
   };
 
   const handleSplit = (origIndex: number, side: LanguageSide | 'both') => {
-    const next = splitRow(segments, origIndex, side);
-    onUpdateSegments(next);
+    const next = splitRow(displaySegments, origIndex, side);
+    if (view === 'all' && next[origIndex + 1]) {
+      next[origIndex + 1] = {
+        ...next[origIndex + 1],
+        chapterId: displaySegments[origIndex]?.chapterId,
+        chapterTitle: displaySegments[origIndex]?.chapterTitle,
+      };
+    }
+    commitSegments(next);
     setSplitMenuIndex(null);
   };
 
   const handleShift = (origIndex: number, side: LanguageSide, direction: ShiftDirection) => {
-    const next = shiftCell(segments, origIndex, side, direction);
-    onUpdateSegments(next);
+    const target = displaySegments[origIndex + (direction === 'up' ? -1 : 1)];
+    if (view === 'all' && displaySegments[origIndex]?.chapterId !== target?.chapterId) return;
+    const next = shiftCell(displaySegments, origIndex, side, direction);
+    if (view === 'all') {
+      const oldIds = new Set(displaySegments.map((segment) => segment.id));
+      const chapterId = displaySegments[origIndex]?.chapterId;
+      const chapterTitle = displaySegments[origIndex]?.chapterTitle;
+      for (let index = 0; index < next.length; index++) {
+        if (!oldIds.has(next[index].id)) {
+          next[index] = { ...next[index], chapterId, chapterTitle };
+        }
+      }
+    }
+    commitSegments(next);
   };
 
   const handleDelete = (origIndex: number) => {
-    const next = deleteRow(segments, origIndex);
-    onUpdateSegments(next);
+    const next = deleteRow(displaySegments, origIndex);
+    commitSegments(next);
   };
 
   const handleAddEmpty = (origIndex: number) => {
-    const next = insertEmptyRowAfter(segments, origIndex);
-    onUpdateSegments(next);
+    const next = insertEmptyRowAfter(displaySegments, origIndex);
+    if (view === 'all' && next[origIndex + 1]) {
+      next[origIndex + 1] = {
+        ...next[origIndex + 1],
+        chapterId: displaySegments[origIndex]?.chapterId,
+        chapterTitle: displaySegments[origIndex]?.chapterTitle,
+      };
+    }
+    commitSegments(next);
   };
 
   return (
     <div className="mx-auto flex h-[calc(100vh-110px)] max-w-[1700px] flex-col p-3 sm:p-5">
+      {chapterTitle && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+          <div className="min-w-0">
+            <h2 className="truncate text-sm font-bold">{chapterTitle}</h2>
+            <p className="truncate text-[11px] text-slate-500">
+              {enFileName || 'English file not uploaded'} · {faFileName || 'Persian file not uploaded'}
+            </p>
+          </div>
+          {onToggleProofread && (
+            <button
+              type="button"
+              onClick={onToggleProofread}
+              className={`rounded-xl px-3 py-2 text-xs font-semibold ${
+                isProofread
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              }`}
+            >
+              {isProofread ? 'Proofread ✓' : 'Mark as Proofread ✓'}
+            </button>
+          )}
+        </div>
+      )}
       {/* Top Filter & Toolbar */}
       <div className="mb-4 shrink-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -145,6 +219,24 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3 dark:border-slate-800">
+          {combinedSegments && (
+            <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setView('chapter')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${view === 'chapter' ? 'bg-white shadow-sm dark:bg-slate-700' : 'text-slate-500'}`}
+              >
+                Current Chapter
+              </button>
+              <button
+                type="button"
+                onClick={() => setView('all')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${view === 'all' ? 'bg-white shadow-sm dark:bg-slate-700' : 'text-slate-500'}`}
+              >
+                All Chapters (Combined)
+              </button>
+            </div>
+          )}
           {/* Search */}
           <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
             <Search className="absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
@@ -268,6 +360,14 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
                     {/* Row Index */}
                     <div className="pt-1.5 text-center font-mono font-medium text-slate-400 dark:text-slate-500">
                       {origIndex + 1}
+                      {view === 'all' && seg.chapterTitle && (
+                        <span
+                          className="mt-1 block max-w-14 truncate rounded bg-indigo-50 px-1 py-0.5 text-[8px] text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                          title={seg.chapterTitle}
+                        >
+                          {seg.chapterTitle}
+                        </span>
+                      )}
                     </div>
 
                     {/* English Cell */}
@@ -416,7 +516,8 @@ export const ProofreadStep: React.FC<ProofreadStepProps> = ({
                     {/* Row Actions */}
                     <div className="flex items-center justify-end gap-1 pt-1.5">
                       {/* Merge Down */}
-                      {origIndex < segments.length - 1 && (
+                      {origIndex < displaySegments.length - 1 &&
+                        !(view === 'all' && seg.chapterId !== displaySegments[origIndex + 1]?.chapterId) && (
                         <button
                           type="button"
                           title="Merge with row below (Both EN & FA)"
