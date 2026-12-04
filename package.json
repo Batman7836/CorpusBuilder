@@ -1,0 +1,44 @@
+{
+  "name": "corpusbuilder",
+  "version": "1.0.0",
+  "description": "Local-first Bilingual Parallel Corpus Aligner & TM Builder (EN-FA)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Batman7836/CorpusBuilder.git"
+  },
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/Batman7836/CorpusBuilder/issues"
+  },
+  "homepage": "https://github.com/Batman7836/CorpusBuilder#readme",
+  "dependencies": {
+    "@google/genai": "^3.7.0",
+    "@tanstack/react-virtual": "^3.14.32",
+    "idb": "^8.0.4",
+    "jszip": "^3.10.2",
+    "lucide-react": "^1.87.0",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}
