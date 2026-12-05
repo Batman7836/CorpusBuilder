@@ -1,0 +1,8 @@
+version: 1.0.0
+files:
+  - url: CorpusBuilder-Setup.exe
+    sha512: ol7vlCf7LNQVoen3dY+3xHGy//4pyE7qKcbNKxX26xY3UJP7ra6llvaHXjUhUGNAmK8U0yfnosk8F/+y9gMvlw==
+    size: 143809084
+path: CorpusBuilder-Setup.exe
+sha512: ol7vlCf7LNQVoen3dY+3xHGy//4pyE7qKcbNKxX26xY3UJP7ra6llvaHXjUhUGNAmK8U0yfnosk8F/+y9gMvlw==
+releaseDate: '2026-12-05T12:36:25.940Z'
