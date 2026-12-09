@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlignmentStep } from './components/AlignmentStep';
 import { ExportStep } from './components/ExportStep';
 import { ProofreadStep } from './components/ProofreadStep';
@@ -7,6 +7,8 @@ import { TopBar } from './components/TopBar';
 import { UploadChunkStep } from './components/UploadChunkStep';
 import { ChapterSidebar } from './components/ChapterSidebar';
 import { ProjectsDashboard } from './components/ProjectsDashboard';
+import { addFolioTextToChapter } from './services/folioSplit/ingest';
+import type { DetectedChapter, FolioLanguage, TextDirection } from './services/folioSplit/types';
 import {
   createChapter,
   createProject,
@@ -44,6 +46,10 @@ import { normalizeEnglishText, normalizePersianText } from './utils/persian';
 import { GeminiRateLimiter } from './utils/rateLimiter';
 import { SAMPLE_EN_TEXT, SAMPLE_FA_TEXT } from './utils/sampleCorpus';
 
+const FolioSplitStudio = lazy(() =>
+  import('./components/FolioSplitStudio').then((module) => ({ default: module.FolioSplitStudio }))
+);
+
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -54,6 +60,7 @@ export const App: React.FC = () => {
   const [currentProject, setCurrentProject] = useState<CorpusProject | null>(null);
 
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isFolioSplitOpen, setIsFolioSplitOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   // Alignment runner state
@@ -819,6 +826,7 @@ export const App: React.FC = () => {
 
   const handleBackToProjects = () => {
     if (isRunningAlignment) return;
+    setIsFolioSplitOpen(false);
     setActiveProject(null);
     setChapters([]);
     setActiveChapterId(null);
@@ -837,6 +845,55 @@ export const App: React.FC = () => {
     }));
     setActiveChapterId(chapter.id);
     setCurrentProject(toWorkspaceProject(activeProject, chapter));
+  };
+
+  const handleImportFolioChapters = async (
+    selected: Array<{ chapter: DetectedChapter; text: string }>,
+    sourceBookFileName: string,
+    sourceFileSize: number,
+    language: FolioLanguage,
+    direction: TextDirection,
+    destinationProjectId: string | null
+  ) => {
+    if (selected.length === 0) throw new Error('Select at least one non-empty chapter to import.');
+    let targetProject = destinationProjectId
+      ? projects.find((project) => project.id === destinationProjectId)
+      : undefined;
+    if (destinationProjectId && !targetProject) {
+      targetProject = await (async () => {
+        const allProjects = await listProjects();
+        return allProjects.find((project) => project.id === destinationProjectId);
+      })();
+      if (!targetProject) throw new Error('The selected corpus project no longer exists.');
+    }
+    if (!targetProject) {
+      const title = sourceBookFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Imported Book';
+      targetProject = createProject(title, 'Literature', sourceBookFileName);
+      await saveProjectToDb(targetProject);
+      setProjects((items) => [targetProject!, ...items]);
+    }
+
+    const existingChapters = await listChapters(targetProject.id);
+    const imported = selected.map(({ chapter, text }, index) =>
+      addFolioTextToChapter(
+        createChapter(targetProject!.id, existingChapters.length + index, chapter.title),
+        chapter,
+        text,
+        sourceBookFileName,
+        sourceFileSize,
+        language,
+        direction
+      )
+    );
+    await Promise.all(imported.map(saveChapter));
+    const allChapters = [...existingChapters, ...imported];
+    setChaptersByProject((items) => ({ ...items, [targetProject!.id]: allChapters }));
+    await activateProject(targetProject);
+    const lastImported = imported[imported.length - 1];
+    setChapters(allChapters);
+    setActiveChapterId(lastImported.id);
+    setCurrentProject(toWorkspaceProject(targetProject, lastImported));
+    await refreshProjects();
   };
 
   const handleSelectChapter = (chapter: Chapter) => {
@@ -944,13 +1001,25 @@ export const App: React.FC = () => {
   if (!activeProject) {
     return (
       <div className="min-h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-        <ProjectsDashboard
-          projects={projects}
-          chaptersByProject={chaptersByProject}
-          onOpenProject={handleOpenProject}
-          onCreateProject={handleCreateProject}
-          onRefresh={refreshProjects}
-        />
+        {isFolioSplitOpen ? (
+          <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500">Loading PDF splitter…</div>}>
+            <FolioSplitStudio
+              projects={projects}
+              activeProjectId={null}
+              onBack={() => setIsFolioSplitOpen(false)}
+              onAddChapters={handleImportFolioChapters}
+            />
+          </Suspense>
+        ) : (
+          <ProjectsDashboard
+            projects={projects}
+            chaptersByProject={chaptersByProject}
+            onOpenProject={handleOpenProject}
+            onCreateProject={handleCreateProject}
+            onRefresh={refreshProjects}
+            onOpenBookSplitter={() => setIsFolioSplitOpen(true)}
+          />
+        )}
       </div>
     );
   }
@@ -1015,9 +1084,21 @@ export const App: React.FC = () => {
               }
               onOpenSettings={() => setIsSettingsOpen(true)}
               onOpenProjects={handleBackToProjects}
+              onOpenBookSplitter={() => setIsFolioSplitOpen(true)}
             />
 
             <main className="pb-12">
+              {isFolioSplitOpen ? (
+                <Suspense fallback={<div className="p-8 text-center text-sm text-slate-500">Loading PDF splitter…</div>}>
+                  <FolioSplitStudio
+                    projects={projects}
+                    activeProjectId={activeProject.id}
+                    onBack={() => setIsFolioSplitOpen(false)}
+                    onAddChapters={handleImportFolioChapters}
+                  />
+                </Suspense>
+              ) : (
+                <>
               {currentProject.activeStep === 'upload' && (
                 <UploadChunkStep
                   enDoc={currentProject.enDoc}
@@ -1094,6 +1175,8 @@ export const App: React.FC = () => {
                   sourceTitle={activeProject.title}
                   onOpenSettings={() => setIsSettingsOpen(true)}
                 />
+              )}
+                </>
               )}
             </main>
 

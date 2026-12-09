@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { BookOpen, Download, FileUp, FolderOpen, Pencil, Plus, Trash2 } from 'lucide-react';
+import { BookOpen, Download, FileUp, FolderOpen, Pencil, Plus, Scissors, Trash2 } from 'lucide-react';
 import type { Chapter, Project } from '../types/corpus';
 import { deleteProject as removeProject, getProjectBackup, importProjectBackup, saveProject } from '../services/db';
 
@@ -9,6 +9,7 @@ interface ProjectsDashboardProps {
   onOpenProject: (project: Project) => void;
   onCreateProject: (title: string, domain: string, sourceMetadata: string) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onOpenBookSplitter: () => void;
 }
 
 const fieldClass =
@@ -22,6 +23,7 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
   onOpenProject,
   onCreateProject,
   onRefresh,
+  onOpenBookSplitter,
 }) => {
   const [dialog, setDialog] = useState<'new' | 'edit' | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
@@ -134,6 +136,13 @@ export const ProjectsDashboard: React.FC<ProjectsDashboardProps> = ({
             className="hidden"
             onChange={(event) => void importBackup(event.target.files?.[0])}
           />
+          <button
+            type="button"
+            onClick={onOpenBookSplitter}
+            className={`${buttonClass} border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-300`}
+          >
+            <Scissors className="h-4 w-4" /> Split Book PDF
+          </button>
           <button
             type="button"
             onClick={() => fileInput.current?.click()}
