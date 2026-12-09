@@ -162,6 +162,10 @@ export interface Chapter {
   targetWordsPerChunk?: number;
   overlapRatio?: number;
   activeStep?: StepId;
+  sourceBookFileName?: string;
+  sourceLanguage?: 'en' | 'fa';
+  textDirection?: 'ltr' | 'rtl';
+  sourceChapterNumber?: number;
 }
 
 export type MergeMode = 'both' | 'en' | 'fa';

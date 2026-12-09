@@ -7,6 +7,7 @@ import {
   KeyRound,
   Moon,
   Settings,
+  Scissors,
   Sparkles,
   Sun,
   Table2,
@@ -27,6 +28,7 @@ interface TopBarProps {
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenProjects: () => void;
+  onOpenBookSplitter: () => void;
 }
 
 const STEPS: Array<{ id: StepId; number: number; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -49,6 +51,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleTheme,
   onOpenSettings,
   onOpenProjects,
+  onOpenBookSplitter,
 }) => {
   const unconfiguredLabel = provider === 'gemini' ? 'Set API Key' : 'Configure Ollama';
   const providerBadge =
@@ -150,6 +153,14 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Right Actions */}
         <div className="order-2 flex items-center gap-2 lg:order-3">
+          <button
+            type="button"
+            onClick={onOpenBookSplitter}
+            className="flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/50 dark:text-indigo-300 dark:hover:bg-indigo-950"
+          >
+            <Scissors className="h-3.5 w-3.5" />
+            <span>Split Book</span>
+          </button>
           <button
             type="button"
             onClick={onOpenSettings}
