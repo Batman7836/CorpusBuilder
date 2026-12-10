@@ -13,7 +13,11 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_EMBED_MODEL } from '../services/db';
+import {
+  DEFAULT_OLLAMA_BASE_URL,
+  DEFAULT_OLLAMA_EMBED_MODEL,
+  supportsThinkingLevel,
+} from '../services/db';
 import { fetchOllamaModels, type OllamaModelInfo } from '../services/ollamaAligner';
 import type {
   AlignmentProvider,
@@ -83,6 +87,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [modelPreset, setModelPreset] = useState<ModelPreset>(settings.modelPreset);
   const [customModelId, setCustomModelId] = useState(settings.customModelId);
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevelOption>(settings.thinkingLevel);
+  const resolvedGeminiModelId =
+    modelPreset === 'custom'
+      ? customModelId.trim()
+      : modelPreset;
+  const geminiSupportsThinking = supportsThinkingLevel(resolvedGeminiModelId);
 
   const [ollamaBaseUrl, setOllamaBaseUrl] = useState(
     settings.ollamaBaseUrl || DEFAULT_OLLAMA_BASE_URL
@@ -367,19 +376,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </select>
                 </div>
 
-                <div>
-                  <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Thinking Level
-                  </label>
-                  <select
-                    value={thinkingLevel}
-                    onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevelOption)}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  >
-                    <option value="LOW">LOW (Default — fast &amp; economical)</option>
-                    <option value="MEDIUM">MEDIUM (Complex literary texts)</option>
-                  </select>
-                </div>
+                {geminiSupportsThinking ? (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Thinking Level
+                    </label>
+                    <select
+                      value={thinkingLevel}
+                      onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevelOption)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      <option value="LOW">LOW (Default — fast &amp; economical)</option>
+                      <option value="MEDIUM">MEDIUM (Complex literary texts)</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                    This Gemma model does not support thinking levels. No <code>thinkingConfig</code>{' '}
+                    parameter will be sent.
+                  </div>
+                )}
               </div>
 
               {modelPreset === 'custom' && (
@@ -391,7 +407,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={customModelId}
                     onChange={(e) => setCustomModelId(e.target.value)}
-                    placeholder="e.g. gemini-3.5-flash-lite"
+                    placeholder="e.g. gemini-3.5-flash-lite or gemma-4-26b-a4b-it"
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
@@ -400,10 +416,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex items-start gap-2 rounded-xl border border-indigo-200/70 bg-indigo-50/70 p-3 text-xs text-indigo-900 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
                 <span>
-                  Generation requests use <code>thinkingConfig.thinkingLevel</code> and strict{' '}
+                  {geminiSupportsThinking
+                    ? <>Generation requests use <code>thinkingConfig.thinkingLevel</code> and strict{' '}</>
+                    : <>Gemma generation requests omit <code>thinkingConfig</code> and use strict{' '}</>}
                   <code>responseSchema</code> JSON output without unsupported sampling/penalty parameters
                   (<code>temperature</code>, <code>topK</code>, <code>topP</code>,{' '}
-                  <code>frequencyPenalty</code>, <code>presencePenalty</code>).
+                  <code>frequencyPenalty</code>, <code>presencePenalty</code>). 
                 </span>
               </div>
 
