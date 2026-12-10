@@ -160,6 +160,11 @@ export function getResolvedModelId(settings: AppSettings): string {
   return settings.modelPreset;
 }
 
+export function supportsThinkingLevel(modelId: string): boolean {
+  const normalizedModelId = modelId.trim().toLowerCase();
+  return Boolean(normalizedModelId) && !normalizedModelId.includes('gemma');
+}
+
 export function isProviderConfigured(settings: AppSettings): boolean {
   if (settings.provider === 'ollama-llm') {
     return Boolean(settings.ollamaBaseUrl.trim() && settings.ollamaLlmModel.trim());

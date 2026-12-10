@@ -1,4 +1,10 @@
-import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type GenerateContentConfig,
+  type Schema,
+} from '@google/genai';
 import type {
   AlignedSegment,
   AlignedSegmentDraft,
@@ -6,6 +12,7 @@ import type {
   ConfidenceLevel,
   ThinkingLevelOption,
 } from '../types/corpus';
+import { supportsThinkingLevel } from './db';
 import { createSegmentId } from '../utils/proofreadOps';
 import {
   estimateGeminiInputTokens,
@@ -242,23 +249,26 @@ ${chunk.faText}`;
         onPacing?.(null);
       }
 
-      const sdkThinkingLevel =
-        thinkingLevel === 'MEDIUM' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
-
       // IMPORTANT: Do NOT pass frequencyPenalty, presencePenalty, temperature, topK, or topP
       // as they are unsupported/ignored on gemini-3.5-flash-lite.
+      const config: GenerateContentConfig = {
+        systemInstruction: ALIGNMENT_SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: ALIGNMENT_RESPONSE_SCHEMA,
+        abortSignal: signal,
+      };
+
+      if (supportsThinkingLevel(modelId)) {
+        config.thinkingConfig = {
+          thinkingLevel:
+            thinkingLevel === 'MEDIUM' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        };
+      }
+
       const response = await ai.models.generateContent({
         model: modelId,
         contents: userPrompt,
-        config: {
-          systemInstruction: ALIGNMENT_SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: ALIGNMENT_RESPONSE_SCHEMA,
-          thinkingConfig: {
-            thinkingLevel: sdkThinkingLevel,
-          },
-          abortSignal: signal,
-        },
+        config,
       });
 
       const text = response.text ?? '';
